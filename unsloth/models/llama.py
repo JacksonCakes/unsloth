@@ -677,6 +677,9 @@ def LlamaModel_fast_forward(
     position_ids:         Optional[torch.LongTensor] = None,
     past_key_values:      Optional[List[torch.FloatTensor]] = None,
     inputs_embeds:        Optional[torch.FloatTensor] = None,
+    chunk_embeddings:     Optional[torch.FloatTensor] = None,
+    chunk_positions:      Optional[torch.LongTensor] = None,
+    chunk_mask:           Optional[torch.Tensor] = None,
     use_cache:            Optional[bool] = None,
     output_attentions:    Optional[bool] = None,
     output_hidden_states: Optional[bool] = None,
@@ -751,6 +754,89 @@ def LlamaModel_fast_forward(
         inputs_embeds = self.embed_tokens(input_ids)
 
     inputs_embeds = inputs_embeds.to(_get_dtype(dtype_from_config(self.config)))
+
+    if chunk_embeddings is not None:
+        if past_key_values is not None:
+            raise ValueError("Unsloth: `chunk_embeddings` are only supported when `past_key_values` is None.")
+
+        projector = getattr(self, "chunk_embedding_projector", None)
+        if projector is None:
+            raise ValueError(
+                "Unsloth: `chunk_embeddings` were provided but `chunk_embedding_projector` is not configured. "
+                "Call `FastLanguageModel.configure_chunk_embeddings(...)` before training."
+            )
+
+        device = inputs_embeds.device
+        projector = projector.to(device)
+
+        chunk_embeddings = chunk_embeddings.to(device)
+        if chunk_embeddings.dim() == 2:
+            chunk_embeddings = chunk_embeddings.unsqueeze(0)
+        if chunk_embeddings.shape[0] != batch_size:
+            if chunk_embeddings.shape[0] == 1:
+                chunk_embeddings = chunk_embeddings.expand(batch_size, -1, -1)
+            else:
+                raise ValueError(
+                    "Unsloth: `chunk_embeddings` batch dimension does not match `input_ids`."
+                )
+
+        if chunk_positions is None:
+            raise ValueError("Unsloth: `chunk_positions` must be provided when using `chunk_embeddings`.")
+
+        chunk_positions = chunk_positions.to(device)
+        if chunk_positions.dim() == 1:
+            chunk_positions = chunk_positions.unsqueeze(0)
+        if chunk_positions.shape[0] != batch_size:
+            if chunk_positions.shape[0] == 1:
+                chunk_positions = chunk_positions.expand(batch_size, -1)
+            else:
+                raise ValueError(
+                    "Unsloth: `chunk_positions` batch dimension does not match `input_ids`."
+                )
+
+        if chunk_mask is not None:
+            chunk_mask = chunk_mask.to(device)
+            if chunk_mask.dim() == 1:
+                chunk_mask = chunk_mask.unsqueeze(0)
+            if chunk_mask.shape[0] != batch_size:
+                if chunk_mask.shape[0] == 1:
+                    chunk_mask = chunk_mask.expand(batch_size, -1)
+                else:
+                    raise ValueError(
+                        "Unsloth: `chunk_mask` batch dimension does not match `input_ids`."
+                    )
+            chunk_mask = chunk_mask.to(torch.bool)
+        else:
+            chunk_mask = torch.ones_like(chunk_positions, dtype=torch.bool, device=device)
+
+        if chunk_embeddings.shape[1] != chunk_positions.shape[1]:
+            if chunk_embeddings.shape[1] == 1:
+                chunk_embeddings = chunk_embeddings.expand(-1, chunk_positions.shape[1], -1)
+            else:
+                raise ValueError(
+                    "Unsloth: The number of provided `chunk_embeddings` does not match `chunk_positions`."
+                )
+
+        projector_input_dtype = projector.weight.dtype
+        chunk_embeddings = chunk_embeddings.to(projector_input_dtype)
+        projected_chunks = projector(chunk_embeddings)
+        projected_chunks = projected_chunks.to(inputs_embeds.dtype)
+
+        if projected_chunks.shape[:2] != chunk_positions.shape:
+            raise ValueError(
+                "Unsloth: Projected chunk embeddings shape does not match `chunk_positions`."
+            )
+
+        active_mask = chunk_mask
+        batch_indices = torch.arange(batch_size, device=device).unsqueeze(1).expand_as(chunk_positions)
+        batch_indices = batch_indices[active_mask]
+        chunk_indices = chunk_positions.to(torch.long)[active_mask]
+
+        if torch.any(chunk_indices >= inputs_embeds.shape[1]):
+            raise IndexError("Unsloth: A chunk position is outside the input sequence length.")
+
+        projected_chunks = projected_chunks[active_mask]
+        inputs_embeds[batch_indices, chunk_indices] = projected_chunks
 
     # Normalized from Gemma
     IS_GEMMA   = self.config.model_type.startswith("gemma")
@@ -1120,6 +1206,9 @@ def CausalLM_fast_forward(fast_forward_inference):
         position_ids: Optional[torch.LongTensor] = None,
         past_key_values: Optional[List[torch.FloatTensor]] = None,
         inputs_embeds: Optional[torch.FloatTensor] = None,
+        chunk_embeddings: Optional[torch.FloatTensor] = None,
+        chunk_positions: Optional[torch.LongTensor] = None,
+        chunk_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.LongTensor] = None,
         use_cache: Optional[bool] = None,
         output_attentions: Optional[bool] = None,
@@ -1154,6 +1243,9 @@ def CausalLM_fast_forward(fast_forward_inference):
                 position_ids = position_ids,
                 past_key_values = past_key_values,
                 inputs_embeds = inputs_embeds,
+                chunk_embeddings = chunk_embeddings,
+                chunk_positions = chunk_positions,
+                chunk_mask = chunk_mask,
                 use_cache = use_cache,
                 output_attentions = output_attentions,
                 output_hidden_states = output_hidden_states,
@@ -1813,6 +1905,62 @@ class FastLlamaModel:
 
 
     @staticmethod
+    def configure_chunk_embeddings(
+        model,
+        chunk_embedding_dim: int,
+        projector: Optional[torch.nn.Module] = None,
+        bias: bool = True,
+        device: Optional[torch.device] = None,
+        dtype: Optional[torch.dtype] = None,
+    ):
+        if chunk_embedding_dim is None or chunk_embedding_dim <= 0:
+            raise ValueError("Unsloth: `chunk_embedding_dim` must be a positive integer.")
+
+        base_model = model
+        while hasattr(base_model, "model"):
+            base_model = base_model.model
+
+        if not hasattr(base_model, "embed_tokens"):
+            raise ValueError("Unsloth: Unable to locate the base language model to attach chunk embeddings.")
+
+        hidden_size = base_model.embed_tokens.weight.shape[1]
+
+        if projector is None:
+            projector = torch.nn.Linear(chunk_embedding_dim, hidden_size, bias=bias)
+        else:
+            if not isinstance(projector, torch.nn.Module):
+                raise TypeError("Unsloth: `projector` must be a torch.nn.Module.")
+            if getattr(projector, "in_features", chunk_embedding_dim) != chunk_embedding_dim:
+                raise ValueError("Unsloth: Provided `projector` has mismatched input dimension.")
+            if getattr(projector, "out_features", hidden_size) != hidden_size:
+                raise ValueError("Unsloth: Provided `projector` output dimension must match the model hidden size.")
+
+        if device is None:
+            device = base_model.embed_tokens.weight.device
+        if dtype is None:
+            dtype = base_model.embed_tokens.weight.dtype
+
+        projector = projector.to(device = device, dtype = dtype)
+
+        base_model.chunk_embedding_projector = projector
+        base_model.chunk_embedding_dim = chunk_embedding_dim
+
+        def _update_config(module):
+            if hasattr(module, "config") and module.config is not None:
+                module.config.chunk_embedding_dim = chunk_embedding_dim
+
+        current = model
+        while True:
+            _update_config(current)
+            if not hasattr(current, "model"):
+                break
+            current = current.model
+
+        return model
+    pass
+
+
+    @staticmethod
     def from_pretrained(
         model_name         = "unsloth/llama-3-8b-bnb-4bit",
         max_seq_length     = None,
@@ -2312,6 +2460,26 @@ class FastLlamaModel:
         if r <= 0:
             raise TypeError(f"Unsloth: Rank of {str(r)} must be larger than 0.")
 
+        chunk_module_name = "chunk_embedding_projector"
+
+        def _locate_chunk_projector(current_model):
+            stack = [current_model]
+            visited = set()
+            while stack:
+                module = stack.pop()
+                module_id = id(module)
+                if module_id in visited:
+                    continue
+                visited.add(module_id)
+
+                if hasattr(module, chunk_module_name):
+                    return getattr(module, chunk_module_name)
+
+                for attribute in ("model", "base_model"):
+                    if hasattr(module, attribute):
+                        stack.append(getattr(module, attribute))
+            return None
+
         if isinstance(model, PeftModelForCausalLM) or isinstance(model, PeftModelForSequenceClassification):
             # Check if exactly the same and then pass through!
             assert(hasattr(model, "peft_config"))
@@ -2477,12 +2645,34 @@ class FastLlamaModel:
                                       "gate_proj", "up_proj", "down_proj",),)
         model.config.update({"unsloth_version" : __version__})
 
-        if type(modules_to_save) is tuple:
-            modules_to_save = list(modules_to_save)
-        pass
+        def _normalize_modules_to_save(modules):
+            if modules is None:
+                return None
+            if isinstance(modules, list):
+                return modules
+            if isinstance(modules, str):
+                return [modules]
+            if isinstance(modules, tuple):
+                return list(modules)
+            if isinstance(modules, set):
+                return list(modules)
+            if isinstance(modules, dict):
+                return list(modules)
+            raise TypeError(
+                "Unsloth: `modules_to_save` must be a string, list, tuple, set, dict, or None."
+            )
+
+        modules_to_save = _normalize_modules_to_save(modules_to_save)
+
+        if _locate_chunk_projector(model) is not None:
+            if modules_to_save is None:
+                modules_to_save = [chunk_module_name]
+            elif chunk_module_name not in modules_to_save:
+                modules_to_save.append(chunk_module_name)
 
         train_lm_head = False
         train_embed_tokens = False
+        train_chunk_projector = False
         final_modules = []
         for module in target_modules:
             if module == "lm_head":
@@ -2553,15 +2743,22 @@ class FastLlamaModel:
                     train_lm_head = True
                 elif module == "embed_tokens":
                     train_embed_tokens = True
+                elif module == chunk_module_name:
+                    train_chunk_projector = True
                 else:
                     raise TypeError(
-                        f"Unsloth: Module = {module} is not allowed. Only 'lm_head' and 'embed_tokens' is allowed."
+                        f"Unsloth: Module = {module} is not allowed. Only 'lm_head', 'embed_tokens', "
+                        f"and '{chunk_module_name}' are allowed."
                     )
             pass
         pass
         if isinstance(modules_to_save, (tuple, list)):
             modules_to_save = list(set(modules_to_save))
         pass
+
+        train_chunk_projector = train_chunk_projector or (
+            modules_to_save is not None and (chunk_module_name in modules_to_save)
+        )
 
         vllm_engine = None
         if hasattr(model, "vllm_engine"):
@@ -2673,6 +2870,27 @@ class FastLlamaModel:
             model.get_output_embeddings().modules_to_save.default\
                 .to(device = DEVICE_TYPE, dtype = new_dtype, non_blocking = True)
             model.get_output_embeddings().modules_to_save.default.requires_grad_(True)
+        pass
+
+        if train_chunk_projector:
+            chunk_module = _locate_chunk_projector(model)
+            if chunk_module is None:
+                raise RuntimeError(
+                    "Unsloth: Unable to locate `chunk_embedding_projector` after applying LoRA."
+                )
+            if not hasattr(chunk_module, "modules_to_save"):
+                raise RuntimeError(
+                    "Unsloth: `chunk_embedding_projector` must be registered as a module to save."
+                )
+
+            chunk_wrapper = chunk_module.modules_to_save.default
+            chunk_dtype = chunk_wrapper.weight.dtype
+            if chunk_dtype == torch.float16:
+                chunk_dtype = torch.float32
+            pass
+
+            chunk_wrapper.to(device = DEVICE_TYPE, dtype = chunk_dtype, non_blocking = True)
+            chunk_wrapper.requires_grad_(True)
         pass
 
         # Patch tokenizer to pad to the right
